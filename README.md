@@ -51,7 +51,7 @@ Use `approx=False` to check each row and retry when needed. The default, `approx
 ## How it works
 
 1) A uniform sample of `S` out of `N` scores contains `S × k / N` of the true top `k` on average. Prof-K picks a threshold a little farther down the sample ranking, so the filter is unlikely to discard a top score.
-2) Prof-K chooses the sample rank and buffer size together. For distinct scores sampled without replacement, **all top `k` survive and all candidates fit** with probability at least $1-\varepsilon$.
+2) Prof-K chooses the sample rank and buffer size together. For distinct scores sampled without replacement, **all top `k` survive and all candidates fit** with probability at least 1-ε.
 3) A Triton kernel counts candidates as it collects them in one pass. If at least `k` pass and all fit, no discarded score can beat the `k`-th largest candidate. Exact mode then returns `torch.topk` on the buffer. Otherwise it retries with a fresh sample.
 
 [The `prof_topk` function](src/profk/core.py#L252) · [GPU kernels in Triton](src/profk/kernels.py)
