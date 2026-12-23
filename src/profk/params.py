@@ -3,6 +3,8 @@ closed-form surrogates of Algorithm 1. The failure budget eps is split equally b
 insufficient recall and buffer overflow."""
 import math
 
+import torch
+
 
 def _cost_ratio(k, alpha=4.29, beta=0.594):
     """Calibrated r(k), the cost of sampling one element relative to selecting one buffer
@@ -106,3 +108,24 @@ def _compute_params_approx(N, k, eps=1e-3, S_min=None, S_max=None, r=None):
     q = t * (1.0 - h + z * math.sqrt(h)) ** 3
     M = math.ceil((N + 1.0) / (S + 1.0) * q)
     return S, int(t), M
+
+
+def _compute_params_approx_rows(N, S, k, eps):
+    """(t, M) of Algorithm 1 for many rows at once: row i selects k of N[i] elements from a
+    sample of S[i] of them. N and S are integer tensors; the rules are those of
+    _compute_params_approx, elementwise. A row with S[i] = 0 gets t = 1 > S[i]."""
+    z = _norminv(1 - eps / 2)
+    N, S = N.double(), S.double()
+    mu = (k - 1) * S / N
+    var = mu * (1.0 - (k - 1) / N) * (N - S) / (N - 1).clamp_min(1)
+    t_normal = torch.ceil(mu + z * var.clamp_min(0).sqrt() + (z * z - 1) / 6) + 1
+    # Poisson(mu) quantile, the first j with cdf(j) >= 1 - eps/2 as in _compute_params_approx;
+    # for mu < 15 the float64 cdf reaches 1 within 160 terms
+    j = torch.arange(160, dtype=torch.float64, device=N.device)
+    m = mu.clamp_min(1e-300).unsqueeze(-1)
+    cdf = torch.cumsum(torch.exp(j * m.log() - m - torch.lgamma(j + 1)), dim=-1)
+    t_poisson = (cdf < 1.0 - eps / 2).sum(dim=-1).double() + 1
+    t = torch.where(mu >= 15.0, t_normal, t_poisson)
+    h = 1.0 / (9.0 * t)
+    M = torch.ceil((N + 1.0) / (S + 1.0) * t * (1.0 - h + z * h.sqrt()) ** 3)
+    return t.long(), M.long()

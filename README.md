@@ -15,6 +15,7 @@
   <a href="#installation"><strong>Installation</strong></a> ·
   <a href="#quick-start"><strong>Quick start</strong></a> ·
   <a href="#how-it-works"><strong>How it works</strong></a> ·
+  <a href="#streaming-scores"><strong>Streaming</strong></a> ·
   <a href="#prof-k-in-action"><strong>Results</strong></a> ·
   <a href="#benchmarks"><strong>Benchmarks</strong></a>
 </p>
@@ -77,6 +78,27 @@ If your input length and `k` stay the same across calls, you can compute the set
 
 </details>
 
+## Streaming scores
+
+Prof-K fixes its threshold and buffer size before it reads the scores. It can therefore select from scores that are computed a block at a time and never stored, such as the output of a large matrix product. Pass a function that returns a block of scores.
+
+```python
+import torch
+from profk import stream_topk
+
+x = torch.randn(4096, 768, device="cuda")     # tokens
+w = torch.randn(65536, 768, device="cuda")    # dictionary
+
+def score(rows, cols):
+    return (x if rows is None else x[rows]) @ w[cols].T
+
+values, indices = stream_topk(score, 4096, 65536, k=64)
+```
+
+`rows` is `None` for every row or a tensor of row indices, and `cols` is a slice or a tensor of column indices. The pass holds one block of scores and the buffer, not the whole 4096 × 65536 matrix. The result is exact: a row that fails the check is scored again and selected without the filter. Ties are broken by index, so many tied scores, such as zeros after a ReLU, do not overflow the buffer.
+
+`stream_topk_global` selects the top `k` of all scores together, as BatchTopK does. It also needs the scores at single positions, for its sample. With `lengths`, the rows of `stream_topk` can have different lengths, as in causal attention. If you write your own scoring kernel, `RowStream` and `GlobalStream` expose the threshold and the buffer, so the kernel can filter the scores as it computes them. [The streaming module](src/profk/stream.py)
+
 ## Prof-K in action
 
 The paper reports these results on an NVIDIA H100.
@@ -119,6 +141,12 @@ python benchmarks/latency.py --powers 20 22 24 > latency.csv
 
 With Matplotlib installed, render your results with `python benchmarks/plot.py latency.csv latency.png`.
 
+Compare the streamed selection with storing `x @ w.T` and calling `torch.topk`. Use `--select all` for the top `k` of all scores.
+
+```bash
+python benchmarks/stream.py > stream.csv
+```
+
 </details>
 
 <details>
@@ -129,6 +157,6 @@ python -m pip install ".[test]"
 python -m pytest tests -q
 ```
 
-The tests compare against PyTorch across both filter paths, ties, batched inputs and low-precision tensors. They also cover the fallback on the GPU, CUDA graph capture, `torch.compile` and gradients. [Test suite](tests/test_profk.py)
+The tests compare against PyTorch across both filter paths, ties, batched inputs and low-precision tensors. They also cover the fallback on the GPU, CUDA graph capture, `torch.compile`, gradients and the streamed selection. [Test suite](tests)
 
 </details>

@@ -1,6 +1,6 @@
 """Triton kernels of Prof-K: the filter pass, the gather of the index path, the threshold
-element of the tie-broken variant, and the radix select that completes failed rows in exact
-mode."""
+element of the tie-broken variant, the radix select that completes failed rows in exact
+mode, and the filter of the streamed selection (stream.py)."""
 import triton
 import triton.language as tl
 
@@ -370,3 +370,71 @@ def _fallback_collect_kernel(
             dst = row * stride_ob + slot
             tl.store(vals_ptr + dst, x, mask=take)
             tl.store(idx_ptr + dst, offs.to(idx_ptr.dtype.element_ty), mask=take)
+
+
+# ------------------------------------------------------------------------------- stream
+
+@triton.jit
+def _stream_tie_index_kernel(
+    vals_ptr, pos_ptr, tau_ptr, t_ptr, thr_idx_ptr, n_samples,
+    S_PAD: tl.constexpr,
+):
+    """_tie_index_small_kernel with a rank t per row: rows of different lengths see
+    different numbers of sampled columns, so their t differ."""
+    row = tl.program_id(axis=0).to(tl.int64)
+    j = tl.arange(0, S_PAD)
+    m = j < n_samples
+    tau = tl.load(tau_ptr + row).to(tl.float32)
+    v = tl.load(vals_ptr + row * n_samples + j, mask=m, other=-float('inf')).to(tl.float32)
+    r = tl.load(t_ptr + row).to(tl.int32) - tl.sum((v > tau).to(tl.int32))
+    eq = ((v == tau) & m).to(tl.int32)
+    hit = (eq == 1) & (tl.cumsum(eq, axis=0) == r)
+    p = tl.load(pos_ptr + j, mask=m, other=0)
+    tl.store(thr_idx_ptr + row, tl.max(tl.where(hit, p, -1), axis=0))
+
+
+@triton.jit(do_not_specialize=['width', 'col0', 'n_cols', 'cap'])
+def _stream_filter_kernel(
+    x_ptr, len_ptr, thresholds_ptr, thr_idx_ptr, count_ptr, vals_ptr, idx_ptr,
+    stride_xb: tl.int64, width, col0, n_cols, cap,
+    PER_ROW: tl.constexpr, HAS_LEN: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    """The filter pass over one chunk of scores, columns col0 .. col0 + width - 1 of every row.
+    The test is that of _passes with the tie-break. PER_ROW: every row has its own threshold
+    element, counter and buffer row of cap slots, and the index is the column. Otherwise one
+    threshold element, one counter and one buffer for all rows, and the index is the flat
+    position row * n_cols + column. The counters run over all chunks of a pass."""
+    pid_chunk = tl.program_id(axis=0)
+    row = tl.program_id(axis=1).to(tl.int64)
+
+    offsets = pid_chunk.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    read_mask = offsets < width
+    cols = col0 + offsets
+    if HAS_LEN:
+        read_mask = read_mask & (cols < tl.load(len_ptr + row))
+    x = tl.load(x_ptr + row * stride_xb + offsets, mask=read_mask, other=-float('inf'))
+
+    if PER_ROW:
+        thresh = tl.load(thresholds_ptr + row)
+        thr_ptr = thr_idx_ptr + row
+        cnt_ptr = count_ptr + row
+        buf = row * cap
+        index = cols
+    else:
+        thresh = tl.load(thresholds_ptr)
+        thr_ptr = thr_idx_ptr
+        cnt_ptr = count_ptr
+        buf = row * 0
+        index = row * n_cols + cols
+
+    pass_mask = _passes(x, thresh, thr_ptr, index, True) & read_mask
+    pass_int = pass_mask.to(tl.int32)
+    n_pass = tl.sum(pass_int)
+
+    if n_pass > 0:
+        global_offset = tl.atomic_add(cnt_ptr, n_pass.to(count_ptr.dtype.element_ty))
+        write_idx = global_offset.to(tl.int64) + (tl.cumsum(pass_int) - 1).to(tl.int64)
+        write_mask = pass_mask & (write_idx < cap)
+        tl.store(vals_ptr + buf + write_idx, x, mask=write_mask)
+        tl.store(idx_ptr + buf + write_idx, index.to(idx_ptr.dtype.element_ty),
+                 mask=write_mask)

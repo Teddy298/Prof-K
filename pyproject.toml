@@ -7,7 +7,7 @@ where = ["src"]
 
 [project]
 name = "profk"
-version = "0.3.0"
+version = "0.4.0"
 description = "Prof-K: probabilistic one-pass filtering for exact top-k selection on GPUs."
 readme = "README.md"
 requires-python = ">=3.9"
