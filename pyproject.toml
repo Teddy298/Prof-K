@@ -7,12 +7,12 @@ where = ["src"]
 
 [project]
 name = "profk"
-version = "0.2.0"
+version = "0.3.0"
 description = "Prof-K: probabilistic one-pass filtering for exact top-k selection on GPUs."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-    "torch>=2.0.0",
+    "torch>=2.4.0",
     "triton>=3.0.0",
 ]
 

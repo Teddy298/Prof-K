@@ -3,7 +3,7 @@
 
 <p align="center">
   <a href="pyproject.toml"><img alt="Python 3.9 or newer" src="https://img.shields.io/badge/Python-3.9%2B-38698C?style=flat-square"></a>
-  <a href="pyproject.toml"><img alt="PyTorch 2.0 or newer" src="https://img.shields.io/badge/PyTorch-2.0%2B-A34B30?style=flat-square"></a>
+  <a href="pyproject.toml"><img alt="PyTorch 2.4 or newer" src="https://img.shields.io/badge/PyTorch-2.4%2B-A34B30?style=flat-square"></a>
   <a href="src/profk/kernels.py"><img alt="Triton kernels" src="https://img.shields.io/badge/Kernels-Triton-625499?style=flat-square"></a>
 </p>
 
@@ -46,15 +46,19 @@ assert torch.equal(values, torch.topk(scores, 1024).values)
 assert torch.equal(scores[indices], values)
 ```
 
-Use `approx=False` to check each row and retry when needed. The default, `approx=True`, returns after one unchecked attempt. Inputs can be FP32, FP16 or BF16. For a batch shaped `[batch, heads, scores]`, the outputs are both shaped `[batch, heads, k]`, with int64 indices.
+Use `approx=False` for a result that is always exact. Each row is checked on the GPU, and a row that fails is finished there with a radix select, so the call never waits on the CPU. The default, `approx=True`, returns after one unchecked attempt. Inputs can be FP32, FP16 or BF16. For a batch shaped `[batch, heads, scores]`, the outputs are both shaped `[batch, heads, k]`, with int64 indices.
+
+Both modes work inside CUDA graphs and under `torch.compile`, including `fullgraph=True` and `mode="reduce-overhead"`. Gradients flow to the selected values, as with `torch.topk`.
+
+Calls on small inputs, up to a few million scores, are limited by kernel launches rather than by the GPU. Capturing them in a CUDA graph, or compiling with `mode="reduce-overhead"`, made them up to 3 times faster in our tests.
 
 ## How it works
 
 1) A uniform sample of `S` out of `N` scores contains `S × k / N` of the true top `k` on average. Prof-K picks a threshold a little farther down the sample ranking, so the filter is unlikely to discard a top score.
 2) Prof-K chooses the sample rank and buffer size together. For distinct scores sampled without replacement, **all top `k` survive and all candidates fit** with probability at least 1-ε.
-3) A Triton kernel counts candidates as it collects them in one pass. If at least `k` pass and all fit, no discarded score can beat the `k`-th largest candidate. Exact mode then returns `torch.topk` on the buffer. Otherwise it retries with a fresh sample.
+3) A Triton kernel counts candidates as it collects them in one pass. If at least `k` pass and all fit, no discarded score can beat the `k`-th largest candidate. Exact mode then returns `torch.topk` on the buffer. Otherwise the GPU finds the exact top `k` of that row with a radix select.
 
-[The `prof_topk` function](src/profk/core.py#L252) · [GPU kernels in Triton](src/profk/kernels.py)
+[The `prof_topk` function](src/profk/core.py#L355) · [GPU kernels in Triton](src/profk/kernels.py)
 
 <details>
 <summary><strong>Prof-K settings</strong></summary>
@@ -63,7 +67,8 @@ Use `approx=False` to check each row and retry when needed. The default, `approx
 | --- | --- |
 | `sorted=False` | Skip sorting if you only need the top values and their indices. By default, the largest value comes first. |
 | `eps=1e-3` | Sets the target probability that the first pass keeps fewer than `k` candidates or overflows the buffer. The default target is 0.1%. |
-| `tie_break='auto'` | On a retry, the filter favors earlier positions when scores tie at the cutoff. Set `True` to do this on the first pass too. |
+| `sync=False` | In exact mode, the check and the fallback stay on the GPU. Set `True` to check on the CPU and retry with a fresh sample instead, which is slightly faster for eager calls on small inputs. |
+| `tie_break='auto'` | On a retry with `sync=True`, the filter favors earlier positions when scores tie at the cutoff. Set `True` to do this on the first pass too, which helps inputs with many tied scores. |
 | `path='auto'` | Prof-K chooses whether to save each candidate’s value immediately or save its index and fetch the value later. It reuses that choice for similar inputs. |
 
 The GPU can sample the same position more than once. For batched inputs, `prof_topk` divides `eps` across the score vectors in the batch.
@@ -124,6 +129,6 @@ python -m pip install ".[test]"
 python -m pytest tests -q
 ```
 
-The tests compare against PyTorch across both filter paths, ties, batched inputs and low-precision tensors. They also cover CUDA graph capture. [Test suite](tests/test_profk.py)
+The tests compare against PyTorch across both filter paths, ties, batched inputs and low-precision tensors. They also cover the fallback on the GPU, CUDA graph capture, `torch.compile` and gradients. [Test suite](tests/test_profk.py)
 
 </details>

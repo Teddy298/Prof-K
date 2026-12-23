@@ -1,7 +1,8 @@
 """
 Tests of Prof-K: agreement with torch.topk for both filter paths and the automatic choice,
-sorted and unsorted output, approximate and exact mode, shapes, dtypes, tiny rows, ties,
-and the tie-broken variant. Requires a CUDA GPU.
+sorted and unsorted output, approximate and both exact modes, shapes, dtypes, tiny rows,
+ties, the tie-broken variant, the radix-select fallback, CUDA graphs, torch.compile and
+autograd. Requires a CUDA GPU.
 
     pytest tests -q
 """
@@ -71,15 +72,17 @@ def test_tiny_rows_and_large_k(N, k):
             assert_topk(x, k, vals, idx, True)
 
 
+@pytest.mark.parametrize('sync', [False, True])
 @pytest.mark.parametrize('name', ['constant', 'few_values'])
-def test_ties_terminate_and_stay_exact(name):
-    # massive ties make every draw fail the check (R = N > M): exact mode must fall back
-    # to torch.topk after a few attempts instead of looping forever
+def test_ties_terminate_and_stay_exact(name, sync):
+    # massive ties make a plain draw fail the check (R = N > M): exact mode must complete
+    # the row on the GPU, or with sync=True redraw and eventually fall back to torch.topk,
+    # instead of looping forever
     N, k = 1 << 18, 1 << 10
     x = torch.zeros(N, device=DEVICE) if name == 'constant' else \
         torch.randint(0, 4, (N,), device=DEVICE).float()
     for path in ('values', 'index'):
-        vals, idx = prof_topk(x, k, approx=False, path=path)
+        vals, idx = prof_topk(x, k, approx=False, path=path, sync=sync)
         assert torch.equal(vals, torch.topk(x, k).values)
         assert torch.equal(x[idx], vals)
         assert idx.unique().numel() == k
@@ -199,8 +202,8 @@ def test_tie_break_changes_nothing_without_ties():
 
 
 def test_exact_mode_ties_succeed_on_the_tie_broken_redraw(monkeypatch):
-    # tie_break='auto': the plain first attempt overflows on a constant input, the redraw
-    # breaks ties and passes, so the torch.topk fallback is not reached
+    # sync=True, tie_break='auto': the plain first attempt overflows on a constant input, the
+    # redraw breaks ties and passes, so the torch.topk fallback is not reached
     calls = []
     real = core._prof_topk_2d
 
@@ -213,7 +216,7 @@ def test_exact_mode_ties_succeed_on_the_tie_broken_redraw(monkeypatch):
     torch.manual_seed(16)
     x = torch.zeros(1 << 18, device=DEVICE)
     k = 1 << 10
-    vals, idx = prof_topk(x, k, approx=False, path='values')
+    vals, idx = prof_topk(x, k, approx=False, path='values', sync=True)
     assert [tb for tb, _, _ in calls] == [False, True]
     _, lo, hi = calls[-1]
     assert k <= lo and hi <= core._params_cached_approx(1 << 18, k, 1e-3)[2]
@@ -277,3 +280,148 @@ def test_changing_shapes_are_tuned_once_per_bucket():
     for name, before in tuned.items():
         assert len(getattr(core, name).cache) - before <= len(passes)
     assert len(core._PATH_CACHE) <= len(passes)
+
+
+# ---------------------------------------------------------------------------
+# Exact mode without host synchronization (sync=False, the default): the check stays on
+# the GPU and a failed row gets its exact top-k from a radix select over the row
+# ---------------------------------------------------------------------------
+
+def _forced(x, k, how, path='values'):
+    """One attempt with parameters that make it fail as asked, completed on the GPU."""
+    N = x.shape[-1]
+    B = x.shape[0] if x.ndim == 2 else 1
+    S, t, M = core._params_cached_approx(N, k, 1e-3 / B)
+    t = {'overflow': S, 'recall': 1, 'normal': t}[how]
+    return _prof_topk_kernel(x, k, S, t, M, path=path, certify=True)
+
+
+@pytest.mark.parametrize('path', ['values', 'index'])
+@pytest.mark.parametrize('how', ['overflow', 'recall', 'normal'])
+@pytest.mark.parametrize('k', [1, 1000, 1 << 14])
+def test_fallback_is_exact_whatever_the_attempt(path, how, k):
+    torch.manual_seed(20)
+    x = torch.randn(1 << 20, device=DEVICE)
+    vals, idx, counts = _forced(x, k, how, path)
+    if how == 'overflow':
+        assert int(counts) > core._params_cached_approx(1 << 20, k, 1e-3)[2]
+    order = vals.argsort(descending=True)
+    assert_topk(x, k, vals[order], idx[order], True)
+
+
+@pytest.mark.parametrize('name', ['constant', 'few_values', 'relu', 'bf16', 'batch'])
+def test_fallback_handles_ties(name):
+    # without tie-breaking these inputs overflow the attempt; the fallback stays exact
+    x = _tie_inputs()[name]
+    vals, idx, _ = _forced(x, 1 << 10, 'normal')
+    assert_topk(x, 1 << 10, vals, idx, False)
+
+
+@pytest.mark.parametrize('n_above', [0, 1, 100, 999])
+def test_fallback_tie_shortcut(n_above):
+    # most elements equal the threshold, so the attempt overflows and the k-th largest value
+    # is the threshold itself: the shortcut must return the n_above larger elements and
+    # k - n_above copies of the tie
+    N, k = 1 << 20, 1000
+    x = torch.ones(N, device=DEVICE)
+    x[torch.randperm(N, device=DEVICE)[:n_above]] = 5.0
+    vals, idx, _ = _forced(x, k, 'normal')
+    assert_topk(x, k, vals, idx, False)
+
+
+def test_fallback_orders_signs_infinities_and_nan():
+    # the radix keys order negative values and infinities like the floats; NaN comes last,
+    # so it is never selected while k other elements exist
+    torch.manual_seed(21)
+    x = torch.randn(1 << 18, device=DEVICE)
+    x[::5] = -x[::5].abs() - 1
+    x[::11] = float('-inf')
+    x[7::13] = float('nan')
+    x[3] = float('inf')
+    k = 5000
+    vals, idx, _ = _forced(x, k, 'overflow')
+    ref = torch.topk(torch.nan_to_num(x, nan=float('-inf'), posinf=float('inf')), k).values
+    assert torch.equal(vals.sort(descending=True).values, ref)
+    assert not vals.isnan().any() and torch.equal(x[idx], vals)
+
+
+@pytest.mark.parametrize('sync', [False, True])
+def test_exact_modes_match_torch_topk(sync):
+    torch.manual_seed(22)
+    for shape, k in [((1 << 22,), 1 << 12), ((32, 1 << 16), 100), ((2, 3, 70_001), 7)]:
+        x = torch.randn(shape, device=DEVICE)
+        vals, idx = prof_topk(x, k, approx=False, sync=sync)
+        assert_topk(x, k, vals, idx, True)
+
+
+def test_exact_mode_is_captured_in_a_cuda_graph_with_the_fallback_inside():
+    # a capture fails on any host synchronization; replays on new data must be exact, also
+    # when they take the fallback
+    N, k = 1 << 20, 256
+    static = torch.randn(4, N, device=DEVICE)
+    for _ in range(2):   # compile and autotune outside the capture
+        prof_topk(static, k, approx=False)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        vals, idx = prof_topk(static, k, approx=False)
+    for data in (torch.randn(4, N, device=DEVICE), torch.zeros(4, N, device=DEVICE),
+                 torch.randint(0, 3, (4, N), device=DEVICE).float()):
+        static.copy_(data)
+        g.replay()
+        torch.cuda.synchronize()
+        assert_topk(static, k, vals, idx, False)
+
+
+def test_sync_true_switches_to_the_device_check_inside_a_capture():
+    N, k = 1 << 18, 64
+    static = torch.randn(N, device=DEVICE)
+    for _ in range(2):
+        prof_topk(static, k, approx=False, sync=True)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        vals, idx = prof_topk(static, k, approx=False, sync=True)
+    static.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert (vals == 0).all() and idx.unique().numel() == k
+
+
+# ---------------------------------------------------------------------------
+# Autograd and torch.compile
+# ---------------------------------------------------------------------------
+
+def test_values_are_differentiable():
+    torch.manual_seed(23)
+    x = torch.randn(3, 1 << 16, device=DEVICE, requires_grad=True)
+    vals, idx = prof_topk(x, 50, approx=False)
+    (vals ** 2).sum().backward()
+    assert torch.equal(x.grad, torch.zeros_like(x).scatter_(-1, idx, 2 * vals.detach()))
+
+
+@pytest.mark.parametrize('mode', ['default', 'reduce-overhead'])
+def test_torch_compile(mode):
+    torch._dynamo.reset()
+    k = 128
+
+    def f(x):
+        vals, idx = prof_topk(x, k, approx=False)
+        return vals * 2, idx
+
+    cf = torch.compile(f, fullgraph=True, mode=mode)
+    for data in (torch.randn(4, 1 << 18, device=DEVICE), torch.zeros(4, 1 << 18, device=DEVICE),
+                 torch.randn(4, 1 << 18, device=DEVICE)):
+        vals, idx = cf(data)
+        assert_topk(data, k, vals.clone() / 2, idx.clone(), False)
+
+
+def test_torch_compile_backward():
+    torch._dynamo.reset()
+    x = torch.randn(2, 1 << 16, device=DEVICE, requires_grad=True)
+
+    def loss(x):
+        vals, _ = prof_topk(x, 64, approx=False)
+        return (vals ** 2).sum()
+
+    torch.compile(loss, fullgraph=True)(x).backward()
+    vals, idx = torch.topk(x.detach(), 64)
+    assert torch.allclose(x.grad, torch.zeros_like(x).scatter_(-1, idx, 2 * vals))

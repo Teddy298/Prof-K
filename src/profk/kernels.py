@@ -1,5 +1,6 @@
-"""Triton kernels of Prof-K: the filter pass, the gather of the index path, and the
-threshold element of the tie-broken variant."""
+"""Triton kernels of Prof-K: the filter pass, the gather of the index path, the threshold
+element of the tie-broken variant, and the radix select that completes failed rows in exact
+mode."""
 import triton
 import triton.language as tl
 
@@ -68,7 +69,8 @@ def _filter_topk_batched_kernel(
     if n_pass > 0:
         # one atomic per block reserves n_pass slots; the counter also counts the elements
         # beyond the buffer capacity, so after the pass it holds the exact R
-        global_offset = tl.atomic_add(count_ptr + pid_batch, n_pass)
+        global_offset = tl.atomic_add(count_ptr + pid_batch,
+                                      n_pass.to(count_ptr.dtype.element_ty))
         local_offset = tl.cumsum(pass_int) - 1
         write_idx = global_offset + local_offset
         write_mask = pass_mask & (write_idx < buffer_cap)
@@ -107,7 +109,8 @@ def _filter_topk_idx_kernel(
     n_pass = tl.sum(pass_int)
 
     if n_pass > 0:
-        global_offset = tl.atomic_add(count_ptr + pid_batch, n_pass)
+        global_offset = tl.atomic_add(count_ptr + pid_batch,
+                                      n_pass.to(count_ptr.dtype.element_ty))
         write_idx = global_offset + tl.cumsum(pass_int) - 1
         write_mask = pass_mask & (write_idx < buffer_cap)
         # the slot offset is formed as one 64-bit tensor before the pointer addition, which
@@ -218,3 +221,152 @@ def _tie_find_kernel(
         hit = (e == 1) & (before + tl.cumsum(e, axis=0) == r)
         p = tl.load(pos_ptr + j, mask=m, other=0)
         tl.store(thr_idx_ptr + row, tl.max(tl.where(hit, p, -1), axis=0))
+
+
+# Exact mode without host synchronization. The check k <= R <= M stays on the GPU: every
+# kernel below first reads the count R of its row and returns at once if the attempt passed,
+# so the host launches the same short sequence on every call. A failed row gets an exact
+# radix select over the whole row: four passes find the k-th largest key one 8-bit digit at a
+# time, and a collect pass writes exactly the top-k into the row's buffer. The grid is sized
+# to the GPU and every program loops over its share of the row, so a skipped fallback costs
+# only the launches and a taken one runs at the memory bandwidth.
+#
+# Ties get a shortcut. Pass 0 also counts the elements above and equal to the threshold tau
+# of the attempt. If fewer than k lie above tau and at least k at or above it, the k-th
+# largest value is tau itself: passes 1-3 are skipped and the collect pass takes everything
+# above tau and as many copies of tau as needed. Massive ties, which made the attempt
+# overflow in the first place, then cost two passes instead of five.
+#
+# Workspace of a row (int64, zeroed by the caller):
+#   [0] key prefix of the k-th largest element, one digit per pass (the full key at the end)
+#   [1] number of elements known to lie above it
+#   [2:6] tickets of the four passes, [6] output slots taken, [7] ties taken
+#   [8] elements above tau, [9] elements equal to tau, [10] set if the tie shortcut applies
+#   [16:272] digit histogram of the current pass
+
+_WS_HIST = tl.constexpr(16)
+WS_SIZE = tl.constexpr(16 + 256)
+
+
+@triton.jit
+def _ordered_key(x):
+    """32-bit key, as int64 in [0, 2^32), that orders like the float32 value. NaN maps to 0,
+    below -inf, so it is selected only when a row has fewer than k other elements."""
+    v = x.to(tl.float32)
+    bits = v.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
+    key = tl.where(bits >= 0x80000000, 0xFFFFFFFF - bits, bits + 0x80000000)
+    return tl.where(v == v, key, 0)
+
+
+@triton.jit
+def _passed(counts_ptr, row, k, cap):
+    r = tl.load(counts_ptr + row)
+    return (r >= k) & (r <= cap)
+
+
+@triton.jit(do_not_specialize=['k', 'cap', 'n_elements', 'n_progs'])
+def _fallback_digit_kernel(
+    x_ptr, counts_ptr, thresholds_ptr, ws_ptr, vals_ptr, k, cap,
+    stride_xb: tl.int64, stride_ob: tl.int64, n_elements: tl.int64, n_progs,
+    PASS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Pass PASS of the radix select: the histogram of digit PASS over the elements whose
+    higher digits match the prefix found so far. The last program of the row to finish
+    turns it into the next digit."""
+    pid = tl.program_id(axis=0)
+    row = tl.program_id(axis=1).to(tl.int64)
+    if _passed(counts_ptr, row, k, cap):
+        return
+    ws = ws_ptr + row * WS_SIZE
+    if PASS > 0:
+        if tl.load(ws + 10) != 0:   # resolved by the tie shortcut of pass 0
+            return
+    if PASS == 0:
+        # the collect pass writes the exact top-k into this buffer: clear it first
+        for start in range(pid * BLOCK, cap, n_progs * BLOCK):
+            s = start + tl.arange(0, BLOCK)
+            tl.store(vals_ptr + row * stride_ob + s, float('-inf'), mask=s < cap)
+
+    shift: tl.constexpr = 24 - 8 * PASS
+    prefix = tl.load(ws)
+    tau_key = _ordered_key(tl.load(thresholds_ptr + row))
+    bins = tl.arange(0, 256)
+    hist = tl.zeros([256], dtype=tl.int32)
+    n_above_tau = tl.zeros((), dtype=tl.int64)
+    n_at_tau = tl.zeros((), dtype=tl.int64)
+    for start in range(pid.to(tl.int64) * BLOCK, n_elements, n_progs * BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        valid = offs < n_elements
+        key = _ordered_key(tl.load(x_ptr + row * stride_xb + offs, mask=valid, other=0.0))
+        match = valid
+        if PASS == 0:
+            n_above_tau += tl.sum((valid & (key > tau_key)).to(tl.int64), axis=0)
+            n_at_tau += tl.sum((valid & (key == tau_key)).to(tl.int64), axis=0)
+        if PASS > 0:
+            match = match & ((key >> (shift + 8)) == prefix)
+        n_match = tl.sum(match.to(tl.int32), axis=0)
+        if n_match > 0:   # after the first pass, few blocks hold a matching element
+            # block histogram in registers (global atomics per element are 4-5x slower);
+            # elements that do not match land in bin 0 and are taken out again
+            digit = tl.where(match, (key >> shift) & 255, 0).to(tl.int32)
+            hist += tl.histogram(digit, 256) - tl.where(bins == 0, BLOCK - n_match, 0)
+    tl.atomic_add(ws + _WS_HIST + bins, hist.to(tl.int64), mask=hist > 0)
+    if PASS == 0:
+        tl.atomic_add(ws + 8, n_above_tau)
+        tl.atomic_add(ws + 9, n_at_tau)
+
+    # the last program of the row picks the digit that holds the k-th largest key
+    if tl.atomic_add(ws + 2 + PASS, 1) == n_progs - 1:
+        h = tl.atomic_xchg(ws + _WS_HIST + bins, 0)   # read, and clear for the next pass
+        above_known = tl.load(ws + 1)
+        at_or_above = tl.cumsum(h, axis=0, reverse=True)
+        d = tl.max(tl.where(at_or_above >= k - above_known, bins, -1), axis=0)
+        strictly_above = tl.sum(tl.where(bins == d, at_or_above - h, 0), axis=0)
+        new_prefix = prefix * 256 + d
+        new_above = above_known + strictly_above
+        if PASS == 0:
+            above_tau = tl.atomic_add(ws + 8, 0)
+            at_tau = tl.atomic_add(ws + 9, 0)
+            if (above_tau < k) & (above_tau + at_tau >= k):   # the k-th largest value is tau
+                new_prefix = tau_key
+                new_above = above_tau
+                tl.store(ws + 10, 1)
+        tl.store(ws, new_prefix)
+        tl.store(ws + 1, new_above)
+
+
+@triton.jit(do_not_specialize=['k', 'cap', 'n_elements', 'n_progs'])
+def _fallback_collect_kernel(
+    x_ptr, counts_ptr, ws_ptr, vals_ptr, idx_ptr, k, cap,
+    stride_xb: tl.int64, stride_ob: tl.int64, n_elements: tl.int64, n_progs,
+    BLOCK: tl.constexpr,
+):
+    """Writes the exact top-k of a failed row into its buffer: every element above the k-th
+    largest key, and as many elements equal to it as are still needed."""
+    pid = tl.program_id(axis=0)
+    row = tl.program_id(axis=1).to(tl.int64)
+    if _passed(counts_ptr, row, k, cap):
+        return
+    ws = ws_ptr + row * WS_SIZE
+    kth = tl.load(ws)
+    ties_needed = k - tl.load(ws + 1)
+    for start in range(pid.to(tl.int64) * BLOCK, n_elements, n_progs * BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        valid = offs < n_elements
+        x = tl.load(x_ptr + row * stride_xb + offs, mask=valid, other=0.0)
+        key = _ordered_key(x)
+        gt = valid & (key > kth)
+        eq = (valid & (key == kth)).to(tl.int32)
+        n_gt = tl.sum(gt.to(tl.int32), axis=0)
+        n_eq = tl.sum(eq, axis=0)
+        if n_gt + n_eq > 0:   # only the few blocks that hold part of the top-k go further
+            ties_before = tl.zeros((), dtype=tl.int64)
+            if n_eq > 0:
+                ties_before = tl.atomic_add(ws + 7, n_eq.to(tl.int64))
+            take = gt | ((eq == 1) & (ties_before + tl.cumsum(eq, axis=0) <= ties_needed))
+            take_i = take.to(tl.int32)
+            slot = (tl.atomic_add(ws + 6, tl.sum(take_i, axis=0).to(tl.int64))
+                    + tl.cumsum(take_i, axis=0) - 1)
+            dst = row * stride_ob + slot
+            tl.store(vals_ptr + dst, x, mask=take)
+            tl.store(idx_ptr + dst, offs.to(idx_ptr.dtype.element_ty), mask=take)
